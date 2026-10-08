@@ -14,7 +14,7 @@ from telegram import (
     BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    ReplyKeyboardRemove,
+    ReplyKeyboardMarkup,
     Update,
 )
 from telegram.ext import (
@@ -44,14 +44,10 @@ MONTH_NAMES = (
     "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь",
 )
 WEEKDAY_NAMES = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
-ADMIN_MENU = InlineKeyboardMarkup(
-    [
-        [InlineKeyboardButton("📝 Новое задание", callback_data="menu:new")],
-        [InlineKeyboardButton("📋 Активные задания", callback_data="menu:tasks")],
-    ]
-)
-CANCEL_KEYBOARD = InlineKeyboardMarkup(
-    [[InlineKeyboardButton("❌ Отмена", callback_data="flow:cancel")]]
+ADMIN_MENU = ReplyKeyboardMarkup(
+    [["📝 Новое задание", "📋 Активные задания"]],
+    resize_keyboard=True,
+    is_persistent=True,
 )
 
 
@@ -270,7 +266,7 @@ async def begin_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.effective_message.reply_text(
         "Напиши текст задания. Чтобы прервать создание, нажми «Отмена» "
         "или отправь /cancel.",
-        reply_markup=CANCEL_KEYBOARD,
+        reply_markup=ADMIN_MENU,
     )
 
 
@@ -279,11 +275,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     uid = update.effective_user.id
     if uid == ADMIN_ID:
-        # Remove the old persistent reply keyboard used by earlier bot versions.
-        await update.message.reply_text(
-            "Меню теперь находится под сообщением.",
-            reply_markup=ReplyKeyboardRemove(),
-        )
         await update.message.reply_text(
             "Привет! Выбери действие в меню ниже.\n\n"
             "Или используй команды: /add, /tasks, /delete ID.",
@@ -339,21 +330,13 @@ async def list_tasks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not can_admin(update):
         await update.message.reply_text("Список заданий доступен только администратору.")
         return
-    await send_active_tasks(context, update.effective_chat.id)
-
-
-async def send_active_tasks(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> None:
     with connect() as db:
         tasks = db.execute(
             """SELECT id, text, interval_minutes, deadline_at FROM tasks
                WHERE completed_at IS NULL ORDER BY id"""
         ).fetchall()
     if not tasks:
-        await context.bot.send_message(
-            chat_id,
-            "Активных заданий пока нет.",
-            reply_markup=ADMIN_MENU,
-        )
+        await update.message.reply_text("Активных заданий пока нет.", reply_markup=ADMIN_MENU)
         return
 
     lines = []
@@ -366,8 +349,7 @@ async def send_active_tasks(context: ContextTypes.DEFAULT_TYPE, chat_id: int) ->
         buttons.append(
             [InlineKeyboardButton(f"🗑 Удалить №{task['id']}", callback_data=f"delete:{task['id']}")]
         )
-    await context.bot.send_message(
-        chat_id,
+    await update.message.reply_text(
         "Активные задания:\n\n" + "\n\n".join(lines),
         reply_markup=InlineKeyboardMarkup(buttons),
     )
@@ -453,6 +435,10 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     draft = context.user_data.get("task_draft")
     if not draft:
+        if value == "📝 Новое задание":
+            await begin_task(update, context)
+        elif value == "📋 Активные задания":
+            await list_tasks(update, context)
         return
 
     if draft.get("step") == "text":
@@ -572,8 +558,7 @@ async def handle_time_callback(query, context: ContextTypes.DEFAULT_TYPE, data: 
         await query.edit_message_text(
             f"✅ Задание №{task_id} создано.\n"
             f"Дедлайн: {fmt_deadline(draft['deadline_at'])}\n"
-            f"Напоминание каждые {fmt_interval(draft['interval'])}.",
-            reply_markup=ADMIN_MENU,
+            f"Напоминание каждые {fmt_interval(draft['interval'])}."
         )
         return
 
@@ -615,25 +600,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not can_admin(update):
         await query.answer("Это меню доступно только администратору.", show_alert=True)
         return
-    if data == "menu:new":
-        context.user_data["task_draft"] = {"step": "text"}
-        await query.answer()
-        await context.bot.send_message(
-            query.message.chat_id,
-            "Напиши текст задания. Чтобы прервать создание, нажми «Отмена» "
-            "или отправь /cancel.",
-            reply_markup=CANCEL_KEYBOARD,
-        )
-    elif data == "menu:tasks":
-        await query.answer()
-        await send_active_tasks(context, query.message.chat_id)
-    elif data == "flow:cancel":
+    if data == "flow:cancel":
         context.user_data.pop("task_draft", None)
         await query.answer()
-        await query.edit_message_text(
-            "Создание задания отменено.",
-            reply_markup=ADMIN_MENU,
-        )
+        await query.edit_message_text("Создание задания отменено.")
     elif data == "flow:interval:custom":
         draft = context.user_data.get("task_draft")
         if not draft:
@@ -663,8 +633,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         task_id = await finish_draft(context, draft)
         await query.edit_message_text(
             f"✅ Задание №{task_id} создано без дедлайна.\n"
-            f"Напоминание каждые {fmt_interval(draft['interval'])}.",
-            reply_markup=ADMIN_MENU,
+            f"Напоминание каждые {fmt_interval(draft['interval'])}."
         )
     elif data == "flow:deadline:choose":
         draft = context.user_data.get("task_draft")
