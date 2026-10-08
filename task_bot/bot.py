@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 
 from telegram import (
     BotCommand,
-    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -329,13 +328,12 @@ async def begin_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def send_creation_text_prompt(
     context: ContextTypes.DEFAULT_TYPE, chat_id: int
 ) -> None:
-    # ForceReply and inline keyboards cannot share a message. Put the cancel
-    # button directly after the focused text prompt so it remains easy to find.
+    # Send a normal prompt: ForceReply makes Telegram show a quoted reply to
+    # the previous message, which is confusing for this menu action.
     await context.bot.send_message(
         chat_id,
         f"Напиши, пожалуйста, о чём попросить {person_name(partner_id(chat_id))}.\n"
         "Если передумал(а), нажми кнопку отмены в следующем сообщении.",
-        reply_markup=ForceReply(input_field_placeholder="Текст просьбы"),
     )
     await context.bot.send_message(
         chat_id, "Отменить создание задания:", reply_markup=FLOW_CANCEL_KEYBOARD
