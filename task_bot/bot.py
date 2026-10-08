@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from telegram import (
     BotCommand,
+    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -56,9 +57,6 @@ RECIPIENT_MENU = InlineKeyboardMarkup(
         [InlineKeyboardButton("📋 Просьбы Наты", callback_data="menu:requests")],
         [InlineKeyboardButton("💬 Написать Нате", callback_data="message:admin")],
     ]
-)
-CANCEL_KEYBOARD = InlineKeyboardMarkup(
-    [[InlineKeyboardButton("❌ Отмена", callback_data="flow:cancel")]]
 )
 
 
@@ -291,9 +289,8 @@ async def create_task(
 async def begin_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["request_flow"] = {"kind": "create", "step": "text"}
     await update.effective_message.reply_text(
-        "Напиши, пожалуйста, о чём попросить Заю. Чтобы отменить, нажми «Отмена» "
-        "или отправь /cancel.",
-        reply_markup=CANCEL_KEYBOARD,
+        "Напиши, пожалуйста, о чём попросить Заю. Чтобы отменить, отправь /cancel.",
+        reply_markup=ForceReply(input_field_placeholder="Текст просьбы"),
     )
 
 
@@ -815,9 +812,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await context.bot.send_message(
             query.message.chat_id,
-            "Напиши, пожалуйста, о чём попросить Заю. Чтобы отменить, нажми «Отмена» "
-            "или отправь /cancel.",
-            reply_markup=CANCEL_KEYBOARD,
+            "Напиши, пожалуйста, о чём попросить Заю. Чтобы отменить, отправь /cancel.",
+            reply_markup=ForceReply(input_field_placeholder="Текст просьбы"),
         )
     elif data == "flow:interval:custom":
         flow = context.user_data.get("request_flow")
