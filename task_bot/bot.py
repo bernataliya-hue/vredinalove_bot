@@ -759,20 +759,11 @@ async def handle_calendar_callback(query, context: ContextTypes.DEFAULT_TYPE, da
             return
         flow["deadline_date"] = selected.isoformat()
         local_now = datetime.now(TIMEZONE)
-        if selected == local_now.date():
-            candidate = local_now + timedelta(minutes=5)
-            rounded_minute = ((candidate.minute + 14) // 15) * 15
-            if rounded_minute == 60:
-                candidate = candidate.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
-            else:
-                candidate = candidate.replace(minute=rounded_minute, second=0, microsecond=0)
-            if candidate.date() != selected:
-                candidate = datetime.combine(selected, time(23, 45), tzinfo=TIMEZONE)
-            flow["hour"] = candidate.hour
-            flow["minute"] = candidate.minute
-        else:
-            flow["hour"] = 12
-            flow["minute"] = 0
+        if selected == local_now.date() and local_now.hour == 23:
+            selected += timedelta(days=1)
+            flow["deadline_date"] = selected.isoformat()
+        flow["hour"] = (local_now.hour + 1) % 24
+        flow["minute"] = 0
         flow["step"] = "time"
         await query.answer()
         await query.edit_message_text(
