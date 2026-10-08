@@ -54,7 +54,8 @@ ADMIN_MENU = InlineKeyboardMarkup(
 )
 RECIPIENT_MENU = InlineKeyboardMarkup(
     [
-        [InlineKeyboardButton("📋 Просьбы Наты", callback_data="menu:requests")],
+        [InlineKeyboardButton("📝 Попросить о помощи", callback_data="menu:new")],
+        [InlineKeyboardButton("📋 Список заданий", callback_data="menu:requests")],
         [InlineKeyboardButton("💬 Написать Нате", callback_data="message:admin")],
     ]
 )
@@ -86,6 +87,15 @@ def init_db() -> None:
         columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
         if "deadline_at" not in columns:
             db.execute("ALTER TABLE tasks ADD COLUMN deadline_at TEXT")
+        if "requester_id" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN requester_id INTEGER")
+        if "assignee_id" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN assignee_id INTEGER")
+        db.execute(
+            "UPDATE tasks SET requester_id = ?, assignee_id = ? "
+            "WHERE requester_id IS NULL OR assignee_id IS NULL",
+            (ADMIN_ID, RECIPIENT_ID),
+        )
 
 
 def now() -> datetime:
@@ -98,6 +108,22 @@ def can_admin(update: Update) -> bool:
 
 def is_recipient(update: Update) -> bool:
     return bool(update.effective_user and update.effective_user.id == RECIPIENT_ID)
+
+
+def is_member(update: Update) -> bool:
+    return can_admin(update) or is_recipient(update)
+
+
+def partner_id(user_id: int) -> int:
+    return RECIPIENT_ID if user_id == ADMIN_ID else ADMIN_ID
+
+
+def person_name(user_id: int) -> str:
+    return "Ната" if user_id == ADMIN_ID else "Зая"
+
+
+def menu_for(user_id: int) -> InlineKeyboardMarkup:
+    return ADMIN_MENU if user_id == ADMIN_ID else RECIPIENT_MENU
 
 
 def fmt_interval(minutes: int) -> str:
@@ -117,21 +143,20 @@ def fmt_deadline(value: str | None) -> str:
 
 def task_message(task: sqlite3.Row, *, is_new: bool = False) -> tuple[str, InlineKeyboardMarkup]:
     deadline = task["deadline_at"]
+    requester_name = person_name(task["requester_id"])
+    assignee_name = person_name(task["assignee_id"])
+    requester_thanks = "благодарна" if task["requester_id"] == ADMIN_ID else "благодарен"
     deadline_line = (
         f"\n\n🗓 Хорошо бы до {fmt_deadline(deadline)}."
         if deadline
-        else "\n\n🗓 Когда будет удобно — буду очень благодарна 💛"
+        else f"\n\n🗓 Когда будет удобно — буду очень {requester_thanks} 💛"
     )
-    if is_new:
-        text = (
-            "💌 Зай, Ната просит тебя о помощи:\n\n"
-            f"{task['text']}{deadline_line}\n\nСпасибо тебе заранее 🥰"
-        )
-    else:
-        text = (
-            "💛 Маленькое напоминание от Наты:\n\n"
-            f"{task['text']}{deadline_line}\n\nБуду очень благодарна, Зай 🥰"
-        )
+    intro = (
+        f"💌 {assignee_name}, {requester_name} просит тебя о помощи:"
+        if is_new else f"💛 Напоминание от {requester_name}:"
+    )
+    thanks = "Спасибо тебе заранее 🥰" if is_new else f"Буду очень {requester_thanks} 🥰"
+    text = f"{intro}\n\n{task['text']}{deadline_line}\n\n{thanks}"
     return (
         text,
         InlineKeyboardMarkup(
@@ -259,19 +284,24 @@ async def create_task(
     text: str,
     interval: int,
     deadline_at: str | None,
+    requester_id: int = ADMIN_ID,
 ) -> int:
     current = now()
+    assignee_id = partner_id(requester_id)
     with connect() as db:
         cursor = db.execute(
             """INSERT INTO tasks
-                (text, interval_minutes, created_at, next_reminder_at, deadline_at)
-                VALUES (?, ?, ?, ?, ?)""",
+                (text, interval_minutes, created_at, next_reminder_at, deadline_at,
+                 requester_id, assignee_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (
                 text,
                 interval,
                 current.isoformat(),
                 (current + timedelta(minutes=interval)).isoformat(),
                 deadline_at,
+                requester_id,
+                assignee_id,
             ),
         )
         task_id = cursor.lastrowid
@@ -280,7 +310,7 @@ async def create_task(
     try:
         message, markup = task_message(task, is_new=True)
         await context.bot.send_message(
-            chat_id=RECIPIENT_ID,
+            chat_id=assignee_id,
             text=message,
             reply_markup=markup,
         )
@@ -290,24 +320,25 @@ async def create_task(
 
 
 async def begin_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    context.user_data["request_flow"] = {"kind": "create", "step": "text"}
+    context.user_data["request_flow"] = {
+        "kind": "create", "step": "text", "requester_id": update.effective_user.id
+    }
     await send_creation_text_prompt(context, update.effective_chat.id)
 
 
 async def send_creation_text_prompt(
     context: ContextTypes.DEFAULT_TYPE, chat_id: int
 ) -> None:
-    # ForceReply and inline keyboards are separate Telegram reply-markup types,
-    # so show the cancel button immediately before the focused text prompt.
+    # ForceReply and inline keyboards cannot share a message. Put the cancel
+    # button directly after the focused text prompt so it remains easy to find.
     await context.bot.send_message(
         chat_id,
-        "Если передумала, можно отменить создание кнопкой ниже.",
-        reply_markup=FLOW_CANCEL_KEYBOARD,
+        f"Напиши, пожалуйста, о чём попросить {person_name(partner_id(chat_id))}.\n"
+        "Если передумал(а), нажми кнопку отмены в следующем сообщении.",
+        reply_markup=ForceReply(input_field_placeholder="Текст просьбы"),
     )
     await context.bot.send_message(
-        chat_id,
-        "Напиши, пожалуйста, о чём попросить Заю.",
-        reply_markup=ForceReply(input_field_placeholder="Текст просьбы"),
+        chat_id, "Отменить создание задания:", reply_markup=FLOW_CANCEL_KEYBOARD
     )
 
 
@@ -322,14 +353,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             reply_markup=ReplyKeyboardRemove(),
         )
         await update.message.reply_text(
-            "Привет, Ната 💛 Кого сегодня попросим о помощи?\n\n"
+            "Привет, Ната 💛 Здесь можно попросить Заю о помощи или посмотреть задания.\n\n"
             "Или используй команды: /add, /requests.",
             reply_markup=ADMIN_MENU,
         )
     elif uid == RECIPIENT_ID:
         await update.message.reply_text(
             "Привет, Зая! Здесь будут появляться просьбы Наты. "
-            "Спасибо, что помогаешь 💛",
+            "Ты тоже можешь попросить Нату о помощи 💛",
             reply_markup=RECIPIENT_MENU,
         )
     else:
@@ -344,8 +375,8 @@ async def my_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def add_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message:
         return
-    if not can_admin(update):
-        await update.message.reply_text("Эта команда доступна только Нате.")
+    if not is_member(update):
+        await update.message.reply_text("Эта команда доступна только Нате и Зае.")
         return
     raw = update.message.text.partition(" ")[2].strip()
     if not raw:
@@ -364,11 +395,13 @@ async def add_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("Напиши текст просьбы после /add.")
         return
 
-    task_id = await create_task(context, raw, interval, None)
+    requester_id = update.effective_user.id
+    task_id = await create_task(context, raw, interval, None, requester_id)
+    assignee = person_name(partner_id(requester_id))
     await update.message.reply_text(
-        f"💌 Просьба отправлена Зае. Напоминания будут приходить "
+        f"💌 Задание отправлено {assignee}. Напоминания будут приходить "
         f"каждые {fmt_interval(interval)}.",
-        reply_markup=ADMIN_MENU,
+        reply_markup=menu_for(requester_id),
     )
 
 
@@ -387,31 +420,42 @@ async def send_active_requests(
 ) -> None:
     with connect() as db:
         tasks = db.execute(
-            """SELECT id, text, interval_minutes, deadline_at FROM tasks
-               WHERE completed_at IS NULL ORDER BY id"""
+            """SELECT id, text, interval_minutes, deadline_at, requester_id, assignee_id FROM tasks
+               WHERE completed_at IS NULL AND (requester_id = ? OR assignee_id = ?)
+               ORDER BY id""",
+            (viewer_id, viewer_id),
         ).fetchall()
     if not tasks:
         await context.bot.send_message(
             chat_id,
             "Сейчас активных просьб нет — можно немного отдохнуть 💛",
-            reply_markup=ADMIN_MENU if viewer_id == ADMIN_ID else RECIPIENT_MENU,
+            reply_markup=menu_for(viewer_id),
         )
         return
 
-    lines = ["Вот, что тебе нужно сделать:" if viewer_id == RECIPIENT_ID
-             else "Вот, что ему осталось сделать:"]
+    lines = []
+    seen_sections = set()
     buttons = []
     for task in tasks:
         deadline = fmt_deadline(task["deadline_at"])
         short_text = task["text"][:16] + ("…" if len(task["text"]) > 16 else "")
-        if viewer_id == RECIPIENT_ID:
-            lines.append(f"• {task['text']}\n  🗓 Дедлайн: {deadline}")
+        assignee_name = person_name(task["assignee_id"])
+        if task["assignee_id"] == viewer_id:
+            section = "Вот, что тебе нужно сделать:"
+        elif task["assignee_id"] == RECIPIENT_ID:
+            section = "Вот, что ему осталось сделать:"
+        else:
+            section = "Вот, что ей осталось сделать:"
+        if section not in seen_sections:
+            lines.append(section)
+            seen_sections.add(section)
+        lines.append(f"• Исполнитель: {assignee_name}\n  {task['text']}\n  🗓 Дедлайн: {deadline}")
+        if task["assignee_id"] == viewer_id:
             buttons.append([
                 InlineKeyboardButton(f"✅ Сделано: {short_text}", callback_data=f"done:{task['id']}"),
                 InlineKeyboardButton(f"⏰ Отложить: {short_text}", callback_data=f"snooze:{task['id']}"),
             ])
-        else:
-            lines.append(f"• {task['text']}\n  🗓 Дедлайн: {deadline}")
+        elif task["requester_id"] == viewer_id:
             buttons.append([InlineKeyboardButton(f"🗑 Снять: {short_text}", callback_data=f"cancel:{task['id']}")])
     await context.bot.send_message(
         chat_id, "\n\n".join(lines),
@@ -426,29 +470,31 @@ async def mark_done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query:
         return
-    if not is_recipient(update):
-        await query.answer("Отметить выполнение может только Зая 💛", show_alert=True)
-        return
-    await query.answer()
     try:
         task_id = int((query.data or "").split(":", 1)[1])
     except (ValueError, IndexError):
         return
     with connect() as db:
+        task = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if not task or not update.effective_user or task["assignee_id"] != update.effective_user.id:
+            await query.answer("Отметить выполнение может только исполнитель.", show_alert=True)
+            return
         cursor = db.execute(
             "UPDATE tasks SET completed_at = ? WHERE id = ? AND completed_at IS NULL",
             (now().isoformat(), task_id),
         )
-        task = db.execute("SELECT text FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    await query.answer()
     if cursor.rowcount:
-        await query.edit_message_text("Спасибо, Зай! Ты меня очень выручил 💛")
+        executor = person_name(task["assignee_id"])
+        await query.edit_message_text(f"Спасибо, {executor}! Задание выполнено 💛")
         try:
+            completion_verb = "выполнила" if task["assignee_id"] == ADMIN_ID else "выполнил"
             await context.bot.send_message(
-                ADMIN_ID,
-                f"🥰 Зая выполнил твою просьбу:\n\n{task['text']}\n\nСпасибо ему! 💛",
+                task["requester_id"],
+                f"🥰 {executor} {completion_verb} твоё задание:\n\n{task['text']}\n\nСпасибо! 💛",
             )
         except Exception:
-            log.exception("Could not notify Nata that her request was completed")
+            log.exception("Could not notify the requester that the task was completed")
     else:
         await query.edit_message_text("Эта просьба уже выполнена или больше не активна 💛")
 
@@ -470,23 +516,21 @@ async def snooze_request(
         )
 
     try:
+        move_verb = "перенесла" if request["assignee_id"] == ADMIN_ID else "перенёс"
         await context.bot.send_message(
-            ADMIN_ID,
-            f"💌 Зая перенёс твою просьбу:\n\n{request['text']}\n\n"
+            request["requester_id"],
+            f"💌 {person_name(request['assignee_id'])} {move_verb} твоё задание:\n\n{request['text']}\n\n"
             f"🗓 Новый срок: {fmt_deadline(deadline_at)}. "
             "Следующее напоминание придёт в это время 💛",
         )
     except Exception:
-        log.exception("Could not notify Nata about a postponed request")
+        log.exception("Could not notify the requester about a postponed task")
     return request
 
 
 async def begin_snooze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     if not query:
-        return
-    if not is_recipient(update):
-        await query.answer("Отложить просьбу может только Зая 💛", show_alert=True)
         return
     try:
         request_id = int((query.data or "").split(":", 1)[1])
@@ -495,11 +539,14 @@ async def begin_snooze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     with connect() as db:
         request = db.execute(
-            "SELECT id FROM tasks WHERE id = ? AND completed_at IS NULL",
+            "SELECT id, assignee_id FROM tasks WHERE id = ? AND completed_at IS NULL",
             (request_id,),
         ).fetchone()
     if not request:
         await query.answer("Эта просьба уже не активна 💛", show_alert=True)
+        return
+    if not update.effective_user or request["assignee_id"] != update.effective_user.id:
+        await query.answer("Отложить задание может только исполнитель.", show_alert=True)
         return
 
     today = datetime.now(TIMEZONE).date()
@@ -507,12 +554,13 @@ async def begin_snooze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "kind": "snooze",
         "step": "calendar",
         "request_id": request_id,
+        "assignee_id": request["assignee_id"],
         "calendar_month": today.replace(day=1),
     }
     context.user_data["request_flow"] = flow
     await query.answer()
     await query.edit_message_text(
-        "Конечно, Зай 💛 Выбери, пожалуйста, когда напомнить об этой просьбе снова:",
+        f"Хорошо, {person_name(update.effective_user.id)} 💛 Выбери, когда напомнить об этом задании снова:",
         reply_markup=calendar_keyboard(flow),
     )
 
@@ -533,7 +581,7 @@ async def reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
     for task in due:
         try:
             message, markup = task_message(task)
-            await context.bot.send_message(RECIPIENT_ID, message, reply_markup=markup)
+            await context.bot.send_message(task["assignee_id"], message, reply_markup=markup)
         except Exception:
             log.exception("Could not send reminder for a request")
 
@@ -545,8 +593,8 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if is_recipient(update) or can_admin(update):
         message_flow = context.user_data.get("message_flow")
         if message_flow:
-            target_id = ADMIN_ID if can_admin(update) else RECIPIENT_ID
-            sender_name = "Наты" if can_admin(update) else "Заи"
+            target_id = partner_id(update.effective_user.id)
+            sender_name = person_name(update.effective_user.id)
             if value.casefold() in {"отмена", "❌ отмена", "cancel"}:
                 context.user_data.pop("message_flow", None)
                 await update.message.reply_text("Отправку сообщения отменила 💛")
@@ -555,7 +603,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await context.bot.send_message(
                 target_id,
                 f"💬 Сообщение от {sender_name}:\n\n{value}",
-                reply_markup=RECIPIENT_MENU if can_admin(update) else ADMIN_MENU,
+                reply_markup=menu_for(target_id),
             )
             try:
                 await update.message.delete()
@@ -564,18 +612,19 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             await context.bot.send_message(
                 update.effective_chat.id,
                 "Сообщение отправлено 💛",
-                reply_markup=ADMIN_MENU if can_admin(update) else RECIPIENT_MENU,
+                reply_markup=menu_for(update.effective_user.id),
             )
             return
-    if not can_admin(update):
+    if not is_member(update):
         return
     if value.casefold() in {"отмена", "❌ отмена", "cancel"}:
         context.user_data.pop("request_flow", None)
-        await update.message.reply_text("Хорошо, отменила просьбу 💛", reply_markup=ADMIN_MENU)
+        await update.message.reply_text("Хорошо, отменил(а) задание 💛", reply_markup=menu_for(update.effective_user.id))
         return
 
     flow = context.user_data.get("request_flow")
-    if not flow or flow.get("kind") != "create":
+    if (not flow or flow.get("kind") != "create"
+            or flow.get("requester_id") != update.effective_user.id):
         return
 
     if flow.get("step") == "text":
@@ -588,7 +637,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         flow["text"] = value
         flow["step"] = "interval"
         await update.message.reply_text(
-            "Как часто мягко напоминать, если просьба ещё не выполнена?",
+            "Как часто напоминать, если задание ещё не выполнено?",
             reply_markup=interval_keyboard(),
         )
     elif flow.get("step") == "custom_interval":
@@ -602,7 +651,7 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             return
         flow["step"] = "deadline"
         await update.message.reply_text(
-            "Теперь выбери срок, к которому будет хорошо успеть, или оставь просьбу без срока.",
+            "Теперь выбери срок выполнения или оставь задание без срока.",
             reply_markup=deadline_choice_keyboard(),
         )
 
@@ -629,6 +678,7 @@ async def finish_draft(context: ContextTypes.DEFAULT_TYPE, draft: dict) -> int:
         draft["text"],
         draft["interval"],
         draft.get("deadline_at"),
+        draft.get("requester_id", ADMIN_ID),
     )
     context.user_data.pop("request_flow", None)
     return task_id
@@ -677,6 +727,7 @@ async def handle_calendar_callback(query, context: ContextTypes.DEFAULT_TYPE, da
 
 async def handle_time_callback(query, context: ContextTypes.DEFAULT_TYPE, data: str) -> None:
     flow = context.user_data.get("request_flow")
+    viewer_id = query.from_user.id
     if not flow:
         await query.answer("Этот выбор уже завершён 💛", show_alert=True)
         return
@@ -697,7 +748,7 @@ async def handle_time_callback(query, context: ContextTypes.DEFAULT_TYPE, data: 
         deadline_local = datetime.combine(selected, selected_time, tzinfo=TIMEZONE)
         if deadline_local <= datetime.now(TIMEZONE):
             await query.answer(
-                "Это время уже прошло, Зай. Выбери время попозже 💛",
+                "Это время уже прошло. Выбери время попозже 💛",
                 show_alert=True,
             )
             return
@@ -709,22 +760,22 @@ async def handle_time_callback(query, context: ContextTypes.DEFAULT_TYPE, data: 
             if not request:
                 await query.edit_message_text(
                     "Эта просьба уже не активна 💛",
-                    reply_markup=RECIPIENT_MENU,
+                    reply_markup=menu_for(viewer_id),
                 )
                 return
             await query.edit_message_text(
-                f"Хорошо, Зай 💛 Напомню об этой просьбе "
-                f"{fmt_deadline(deadline_at)}. Спасибо, что предупредил 🥰",
-                reply_markup=RECIPIENT_MENU,
+                f"Хорошо, {person_name(viewer_id)} 💛 Напомню об этом задании "
+                f"{fmt_deadline(deadline_at)}. Спасибо, что предупредил(а) 🥰",
+                reply_markup=menu_for(viewer_id),
             )
         else:
             flow["deadline_at"] = deadline_at
             await finish_draft(context, flow)
             await query.edit_message_text(
-                f"💌 Просьба отправлена Зае.\n"
+                f"💌 Задание отправлено {person_name(partner_id(viewer_id))}.\n"
                 f"Срок: {fmt_deadline(deadline_at)}.\n"
                 f"Напоминания — каждые {fmt_interval(flow['interval'])} 💛",
-                reply_markup=ADMIN_MENU,
+                reply_markup=menu_for(viewer_id),
             )
         return
 
@@ -748,11 +799,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     data = query.data
 
     if data in {"message:admin", "message:recipient"}:
-        if data == "message:recipient" and not can_admin(update):
-            await query.answer("Эта кнопка доступна только Нате.", show_alert=True)
-            return
-        if data == "message:admin" and not is_recipient(update):
-            await query.answer("Эта кнопка доступна только Зае.", show_alert=True)
+        if not is_member(update):
+            await query.answer("Эта кнопка доступна только участникам бота.", show_alert=True)
             return
         context.user_data["message_flow"] = True
         await query.answer()
@@ -766,7 +814,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     if data == "message:cancel":
-        if not (can_admin(update) or is_recipient(update)):
+        if not is_member(update):
             await query.answer("Эта кнопка доступна только участникам бота.", show_alert=True)
             return
         if not context.user_data.get("message_flow"):
@@ -776,7 +824,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await query.edit_message_text(
             "Отправку сообщения отменили 💛",
-            reply_markup=ADMIN_MENU if can_admin(update) else RECIPIENT_MENU,
+            reply_markup=menu_for(update.effective_user.id),
         )
         return
 
@@ -787,18 +835,19 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await begin_snooze(update, context)
         return
     if data.startswith("cancel:"):
-        if not can_admin(update):
-            await query.answer("Эту просьбу может снять только Ната.", show_alert=True)
-            return
         request_id = int(data.split(":", 1)[1])
         with connect() as db:
+            task = db.execute("SELECT requester_id FROM tasks WHERE id = ?", (request_id,)).fetchone()
+            if not task or not update.effective_user or task["requester_id"] != update.effective_user.id:
+                await query.answer("Снять задание может только автор просьбы.", show_alert=True)
+                return
             cursor = db.execute(
                 "DELETE FROM tasks WHERE id = ? AND completed_at IS NULL",
                 (request_id,),
             )
         await query.answer("Убрала 💛" if cursor.rowcount else "Просьба уже не активна.")
-        await query.edit_message_text("Ната убрала просьбу из списка 💛")
-        await send_active_requests(context, query.message.chat_id, ADMIN_ID)
+        await query.edit_message_text(f"{person_name(update.effective_user.id)} убрал(а) задание из списка 💛")
+        await send_active_requests(context, query.message.chat_id, update.effective_user.id)
         return
 
     if data == "menu:requests":
@@ -815,8 +864,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         allowed = bool(
             flow
             and (
-                (flow.get("kind") == "create" and can_admin(update))
-                or (flow.get("kind") == "snooze" and is_recipient(update))
+                (flow.get("kind") == "create" and update.effective_user
+                 and flow.get("requester_id") == update.effective_user.id)
+                or (flow.get("kind") == "snooze" and update.effective_user
+                    and flow.get("assignee_id") == update.effective_user.id)
             )
         )
         if not allowed:
@@ -826,7 +877,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await query.edit_message_text(
             "Хорошо, отменила 💛",
-            reply_markup=ADMIN_MENU if can_admin(update) else RECIPIENT_MENU,
+            reply_markup=menu_for(update.effective_user.id),
         )
         return
 
@@ -835,8 +886,10 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         allowed = bool(
             flow
             and (
-                (flow.get("kind") == "create" and can_admin(update))
-                or (flow.get("kind") == "snooze" and is_recipient(update))
+                (flow.get("kind") == "create" and update.effective_user
+                 and flow.get("requester_id") == update.effective_user.id)
+                or (flow.get("kind") == "snooze" and update.effective_user
+                    and flow.get("assignee_id") == update.effective_user.id)
             )
         )
         if not allowed:
@@ -848,16 +901,19 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await handle_time_callback(query, context, data)
         return
 
-    if not can_admin(update):
-        await query.answer("Это меню доступно только Нате 💛", show_alert=True)
+    if not is_member(update):
+        await query.answer("Это меню доступно только участникам 💛", show_alert=True)
         return
     if data == "menu:new":
-        context.user_data["request_flow"] = {"kind": "create", "step": "text"}
+        context.user_data["request_flow"] = {
+            "kind": "create", "step": "text", "requester_id": update.effective_user.id
+        }
         await query.answer()
         await send_creation_text_prompt(context, query.message.chat_id)
     elif data == "flow:interval:custom":
         flow = context.user_data.get("request_flow")
-        if not flow or flow.get("kind") != "create":
+        if (not flow or flow.get("kind") != "create"
+                or flow.get("requester_id") != update.effective_user.id):
             await query.answer("Начни создание просьбы заново 💛", show_alert=True)
             return
         flow["step"] = "custom_interval"
@@ -869,7 +925,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         )
     elif data.startswith("flow:interval:"):
         flow = context.user_data.get("request_flow")
-        if not flow or flow.get("kind") != "create":
+        if (not flow or flow.get("kind") != "create"
+                or flow.get("requester_id") != update.effective_user.id):
             await query.answer("Начни создание просьбы заново 💛", show_alert=True)
             return
         flow["interval"] = int(data.split(":")[2])
@@ -878,19 +935,22 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await prompt_deadline_choice(query)
     elif data == "flow:deadline:none":
         flow = context.user_data.get("request_flow")
-        if not flow or flow.get("kind") != "create" or "text" not in flow or "interval" not in flow:
+        if (not flow or flow.get("kind") != "create"
+                or flow.get("requester_id") != update.effective_user.id
+                or "text" not in flow or "interval" not in flow):
             await query.answer("Начни создание просьбы заново 💛", show_alert=True)
             return
         await query.answer()
         await finish_draft(context, flow)
         await query.edit_message_text(
-            f"💌 Просьба отправлена Зае.\n"
+                f"💌 Задание отправлено {person_name(partner_id(update.effective_user.id))}.\n"
             f"Напоминания — каждые {fmt_interval(flow['interval'])} 💛",
-            reply_markup=ADMIN_MENU,
+            reply_markup=menu_for(update.effective_user.id),
         )
     elif data == "flow:deadline:choose":
         flow = context.user_data.get("request_flow")
-        if not flow or flow.get("kind") != "create":
+        if (not flow or flow.get("kind") != "create"
+                or flow.get("requester_id") != update.effective_user.id):
             await query.answer("Начни создание просьбы заново 💛", show_alert=True)
             return
         flow["calendar_month"] = datetime.now(TIMEZONE).date().replace(day=1)
@@ -911,8 +971,10 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     allowed = bool(
         flow
         and (
-            (flow.get("kind") == "create" and can_admin(update))
-            or (flow.get("kind") == "snooze" and is_recipient(update))
+            (flow.get("kind") == "create" and update.effective_user
+             and flow.get("requester_id") == update.effective_user.id)
+            or (flow.get("kind") == "snooze" and update.effective_user
+                and flow.get("assignee_id") == update.effective_user.id)
         )
     )
     if not allowed:
@@ -921,7 +983,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     context.user_data.pop("request_flow", None)
     await update.message.reply_text(
         "Хорошо, отменила 💛",
-        reply_markup=ADMIN_MENU if can_admin(update) else RECIPIENT_MENU,
+        reply_markup=menu_for(update.effective_user.id),
     )
 
 
