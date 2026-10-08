@@ -58,6 +58,9 @@ RECIPIENT_MENU = InlineKeyboardMarkup(
         [InlineKeyboardButton("💬 Написать Нате", callback_data="message:admin")],
     ]
 )
+FLOW_CANCEL_KEYBOARD = InlineKeyboardMarkup(
+    [[InlineKeyboardButton("❌ Отмена", callback_data="flow:cancel")]]
+)
 
 
 def connect() -> sqlite3.Connection:
@@ -288,8 +291,22 @@ async def create_task(
 
 async def begin_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data["request_flow"] = {"kind": "create", "step": "text"}
-    await update.effective_message.reply_text(
-        "Напиши, пожалуйста, о чём попросить Заю. Чтобы отменить, отправь /cancel.",
+    await send_creation_text_prompt(context, update.effective_chat.id)
+
+
+async def send_creation_text_prompt(
+    context: ContextTypes.DEFAULT_TYPE, chat_id: int
+) -> None:
+    # ForceReply and inline keyboards are separate Telegram reply-markup types,
+    # so show the cancel button immediately before the focused text prompt.
+    await context.bot.send_message(
+        chat_id,
+        "Если передумала, можно отменить создание кнопкой ниже.",
+        reply_markup=FLOW_CANCEL_KEYBOARD,
+    )
+    await context.bot.send_message(
+        chat_id,
+        "Напиши, пожалуйста, о чём попросить Заю.",
         reply_markup=ForceReply(input_field_placeholder="Текст просьбы"),
     )
 
@@ -540,7 +557,12 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 f"💬 Сообщение от {sender_name}:\n\n{value}",
                 reply_markup=RECIPIENT_MENU if can_admin(update) else ADMIN_MENU,
             )
-            await update.message.reply_text(
+            try:
+                await update.message.delete()
+            except Exception:
+                log.exception("Could not remove the delivered message from the sender's chat")
+            await context.bot.send_message(
+                update.effective_chat.id,
                 "Сообщение отправлено 💛",
                 reply_markup=ADMIN_MENU if can_admin(update) else RECIPIENT_MENU,
             )
@@ -558,7 +580,10 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     if flow.get("step") == "text":
         if not value:
-            await update.message.reply_text("Напиши, пожалуйста, текст просьбы 💛")
+            await update.message.reply_text(
+                "Напиши, пожалуйста, текст просьбы 💛",
+                reply_markup=FLOW_CANCEL_KEYBOARD,
+            )
             return
         flow["text"] = value
         flow["step"] = "interval"
@@ -571,7 +596,8 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             flow["interval"] = parse_interval(value)
         except (ValueError, IndexError):
             await update.message.reply_text(
-                "Не распознал интервал. Напиши, например, 30m, 6h или 1d."
+                "Не распознал интервал. Напиши, например, 30m, 6h или 1d.",
+                reply_markup=FLOW_CANCEL_KEYBOARD,
             )
             return
         flow["step"] = "deadline"
@@ -732,7 +758,25 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await context.bot.send_message(
             query.message.chat_id,
-            "Напиши сообщение. Чтобы отменить отправку, отправь «Отмена».",
+            "Напиши сообщение:",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Отмена", callback_data="message:cancel")]]
+            ),
+        )
+        return
+
+    if data == "message:cancel":
+        if not (can_admin(update) or is_recipient(update)):
+            await query.answer("Эта кнопка доступна только участникам бота.", show_alert=True)
+            return
+        if not context.user_data.get("message_flow"):
+            await query.answer("Отправка сообщения уже завершена.", show_alert=True)
+            return
+        context.user_data.pop("message_flow", None)
+        await query.answer()
+        await query.edit_message_text(
+            "Отправку сообщения отменили 💛",
+            reply_markup=ADMIN_MENU if can_admin(update) else RECIPIENT_MENU,
         )
         return
 
@@ -810,11 +854,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data == "menu:new":
         context.user_data["request_flow"] = {"kind": "create", "step": "text"}
         await query.answer()
-        await context.bot.send_message(
-            query.message.chat_id,
-            "Напиши, пожалуйста, о чём попросить Заю. Чтобы отменить, отправь /cancel.",
-            reply_markup=ForceReply(input_field_placeholder="Текст просьбы"),
-        )
+        await send_creation_text_prompt(context, query.message.chat_id)
     elif data == "flow:interval:custom":
         flow = context.user_data.get("request_flow")
         if not flow or flow.get("kind") != "create":
@@ -824,7 +864,8 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await query.edit_message_text(
             "Напиши интервал в формате 30m, 6h или 1d. "
-            "Максимум — 365 дней.\n\nДля отмены отправь /cancel."
+            "Максимум — 365 дней.",
+            reply_markup=FLOW_CANCEL_KEYBOARD,
         )
     elif data.startswith("flow:interval:"):
         flow = context.user_data.get("request_flow")
