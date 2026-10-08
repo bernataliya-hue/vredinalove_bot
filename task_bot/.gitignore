@@ -1,0 +1,13 @@
+# Local secrets and configuration
+.env
+.env.*
+!.env.example
+
+# Runtime database and Python artifacts
+data/
+*.sqlite3
+*.db
+__pycache__/
+*.py[cod]
+.venv/
+venv/
