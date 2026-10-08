@@ -669,6 +669,51 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         )
 
 
+async def handle_admin_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.photo or not is_member(update):
+        return
+    if not context.user_data.get("message_flow"):
+        return
+
+    sender_id = update.effective_user.id
+    target_id = partner_id(sender_id)
+    sender_name = person_name(sender_id)
+    caption = f"💬 Фото от {sender_name}"
+    if update.message.caption:
+        caption += f":\n\n{update.message.caption}"
+
+    context.user_data.pop("message_flow", None)
+    photo_id = update.message.photo[-1].file_id
+    if len(caption) <= 1024:
+        await context.bot.send_photo(
+            chat_id=target_id,
+            photo=photo_id,
+            caption=caption,
+            reply_markup=menu_for(target_id),
+        )
+    else:
+        await context.bot.send_photo(
+            chat_id=target_id,
+            photo=photo_id,
+            caption=f"💬 Фото от {sender_name}",
+        )
+        await context.bot.send_message(
+            chat_id=target_id,
+            text=update.message.caption,
+            reply_markup=menu_for(target_id),
+        )
+
+    try:
+        await update.message.delete()
+    except Exception:
+        log.exception("Could not remove the delivered photo from the sender's chat")
+    await context.bot.send_message(
+        chat_id=update.effective_chat.id,
+        text="Фото отправлено 💛",
+        reply_markup=menu_for(sender_id),
+    )
+
+
 def move_calendar_month(current: date, delta: int) -> date:
     month_index = current.year * 12 + current.month - 1 + delta
     year, month_zero = divmod(month_index, 12)
@@ -819,7 +864,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await context.bot.send_message(
             query.message.chat_id,
-            "Напиши сообщение:",
+            "Напиши сообщение или отправь фото:",
             reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("❌ Отмена", callback_data="message:cancel")]]
             ),
@@ -1039,6 +1084,7 @@ def main() -> None:
     application.add_handler(CommandHandler("cancel", cancel_command))
     application.add_handler(CallbackQueryHandler(callback_router))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_admin_text))
+    application.add_handler(MessageHandler(filters.PHOTO, handle_admin_photo))
     application.add_error_handler(on_error)
     if application.job_queue is None:
         raise RuntimeError("Install python-telegram-bot with the job-queue extra")
