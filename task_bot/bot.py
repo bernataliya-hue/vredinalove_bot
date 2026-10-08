@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 
 from telegram import (
     BotCommand,
-    ForceReply,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -122,6 +121,22 @@ def person_name(user_id: int) -> str:
     return "Ната" if user_id == ADMIN_ID else "Зая"
 
 
+def person_accusative(user_id: int) -> str:
+    return "Нату" if user_id == ADMIN_ID else "Заю"
+
+
+def person_dative(user_id: int) -> str:
+    return "Нате" if user_id == ADMIN_ID else "Зае"
+
+
+def person_genitive(user_id: int) -> str:
+    return "Наты" if user_id == ADMIN_ID else "Заи"
+
+
+def person_address(user_id: int) -> str:
+    return "Ната" if user_id == ADMIN_ID else "Зай"
+
+
 def menu_for(user_id: int) -> InlineKeyboardMarkup:
     return ADMIN_MENU if user_id == ADMIN_ID else RECIPIENT_MENU
 
@@ -144,7 +159,6 @@ def fmt_deadline(value: str | None) -> str:
 def task_message(task: sqlite3.Row, *, is_new: bool = False) -> tuple[str, InlineKeyboardMarkup]:
     deadline = task["deadline_at"]
     requester_name = person_name(task["requester_id"])
-    assignee_name = person_name(task["assignee_id"])
     requester_thanks = "благодарна" if task["requester_id"] == ADMIN_ID else "благодарен"
     deadline_line = (
         f"\n\n🗓 Хорошо бы до {fmt_deadline(deadline)}."
@@ -152,7 +166,7 @@ def task_message(task: sqlite3.Row, *, is_new: bool = False) -> tuple[str, Inlin
         else f"\n\n🗓 Когда будет удобно — буду очень {requester_thanks} 💛"
     )
     intro = (
-        f"💌 {assignee_name}, {requester_name} просит тебя о помощи:"
+        f"💌 {person_address(task['assignee_id'])}, {requester_name} просит тебя о помощи:"
         if is_new else f"💛 Напоминание от {requester_name}:"
     )
     thanks = "Спасибо тебе заранее 🥰" if is_new else f"Буду очень {requester_thanks} 🥰"
@@ -329,13 +343,12 @@ async def begin_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 async def send_creation_text_prompt(
     context: ContextTypes.DEFAULT_TYPE, chat_id: int
 ) -> None:
-    # ForceReply and inline keyboards cannot share a message. Put the cancel
-    # button directly after the focused text prompt so it remains easy to find.
+    # Send a normal prompt: ForceReply makes Telegram show a quoted reply to
+    # the previous message, which is confusing for this menu action.
     await context.bot.send_message(
         chat_id,
-        f"Напиши, пожалуйста, о чём попросить {person_name(partner_id(chat_id))}.\n"
+        f"Напиши, пожалуйста, о чём попросить {person_accusative(partner_id(chat_id))}.\n"
         "Если передумал(а), нажми кнопку отмены в следующем сообщении.",
-        reply_markup=ForceReply(input_field_placeholder="Текст просьбы"),
     )
     await context.bot.send_message(
         chat_id, "Отменить создание задания:", reply_markup=FLOW_CANCEL_KEYBOARD
@@ -397,7 +410,7 @@ async def add_task(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     requester_id = update.effective_user.id
     task_id = await create_task(context, raw, interval, None, requester_id)
-    assignee = person_name(partner_id(requester_id))
+    assignee = person_dative(partner_id(requester_id))
     await update.message.reply_text(
         f"💌 Задание отправлено {assignee}. Напоминания будут приходить "
         f"каждые {fmt_interval(interval)}.",
@@ -449,7 +462,7 @@ async def send_active_requests(
         if section not in seen_sections:
             lines.append(section)
             seen_sections.add(section)
-        lines.append(f"• Исполнитель: {assignee_name}\n  {task['text']}\n  🗓 Дедлайн: {deadline}")
+        lines.append(f"• Кто сделает: {assignee_name}\n  {task['text']}\n  🗓 Дедлайн: {deadline}")
         if task["assignee_id"] == viewer_id:
             buttons.append([
                 InlineKeyboardButton(f"✅ Сделано: {short_text}", callback_data=f"done:{task['id']}"),
@@ -560,7 +573,7 @@ async def begin_snooze(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     context.user_data["request_flow"] = flow
     await query.answer()
     await query.edit_message_text(
-        f"Хорошо, {person_name(update.effective_user.id)} 💛 Выбери, когда напомнить об этом задании снова:",
+        f"Хорошо, {person_address(update.effective_user.id)} 💛 Выбери, когда напомнить об этом задании снова:",
         reply_markup=calendar_keyboard(flow),
     )
 
@@ -764,7 +777,7 @@ async def handle_time_callback(query, context: ContextTypes.DEFAULT_TYPE, data: 
                 )
                 return
             await query.edit_message_text(
-                f"Хорошо, {person_name(viewer_id)} 💛 Напомню об этом задании "
+                f"Хорошо, {person_address(viewer_id)} 💛 Напомню об этом задании "
                 f"{fmt_deadline(deadline_at)}. Спасибо, что предупредил(а) 🥰",
                 reply_markup=menu_for(viewer_id),
             )
@@ -772,7 +785,7 @@ async def handle_time_callback(query, context: ContextTypes.DEFAULT_TYPE, data: 
             flow["deadline_at"] = deadline_at
             await finish_draft(context, flow)
             await query.edit_message_text(
-                f"💌 Задание отправлено {person_name(partner_id(viewer_id))}.\n"
+                f"💌 Задание отправлено {person_dative(partner_id(viewer_id))}.\n"
                 f"Срок: {fmt_deadline(deadline_at)}.\n"
                 f"Напоминания — каждые {fmt_interval(flow['interval'])} 💛",
                 reply_markup=menu_for(viewer_id),
@@ -837,13 +850,21 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if data.startswith("cancel:"):
         request_id = int(data.split(":", 1)[1])
         with connect() as db:
-            task = db.execute("SELECT requester_id FROM tasks WHERE id = ?", (request_id,)).fetchone()
+            task = db.execute(
+                "SELECT requester_id, assignee_id FROM tasks WHERE id = ?",
+                (request_id,),
+            ).fetchone()
             if not task or not update.effective_user or task["requester_id"] != update.effective_user.id:
                 await query.answer("Снять задание может только автор просьбы.", show_alert=True)
                 return
             cursor = db.execute(
                 "DELETE FROM tasks WHERE id = ? AND completed_at IS NULL",
                 (request_id,),
+            )
+        if cursor.rowcount:
+            await context.bot.send_message(
+                chat_id=task["assignee_id"],
+                text=f"Просьба от {person_genitive(task['requester_id'])} отменена 💛",
             )
         await query.answer("Убрала 💛" if cursor.rowcount else "Просьба уже не активна.")
         await query.edit_message_text(f"{person_name(update.effective_user.id)} убрал(а) задание из списка 💛")
@@ -943,7 +964,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await finish_draft(context, flow)
         await query.edit_message_text(
-                f"💌 Задание отправлено {person_name(partner_id(update.effective_user.id))}.\n"
+            f"💌 Задание отправлено {person_dative(partner_id(update.effective_user.id))}.\n"
             f"Напоминания — каждые {fmt_interval(flow['interval'])} 💛",
             reply_markup=menu_for(update.effective_user.id),
         )
