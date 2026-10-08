@@ -540,7 +540,12 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 f"💬 Сообщение от {sender_name}:\n\n{value}",
                 reply_markup=RECIPIENT_MENU if can_admin(update) else ADMIN_MENU,
             )
-            await update.message.reply_text(
+            try:
+                await update.message.delete()
+            except Exception:
+                log.exception("Could not remove the delivered message from the sender's chat")
+            await context.bot.send_message(
+                update.effective_chat.id,
                 "Сообщение отправлено 💛",
                 reply_markup=ADMIN_MENU if can_admin(update) else RECIPIENT_MENU,
             )
