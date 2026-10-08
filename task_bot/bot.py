@@ -732,7 +732,25 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.answer()
         await context.bot.send_message(
             query.message.chat_id,
-            "Напиши сообщение. Чтобы отменить отправку, отправь «Отмена».",
+            "Напиши сообщение:",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("❌ Отмена", callback_data="message:cancel")]]
+            ),
+        )
+        return
+
+    if data == "message:cancel":
+        if not (can_admin(update) or is_recipient(update)):
+            await query.answer("Эта кнопка доступна только участникам бота.", show_alert=True)
+            return
+        if not context.user_data.get("message_flow"):
+            await query.answer("Отправка сообщения уже завершена.", show_alert=True)
+            return
+        context.user_data.pop("message_flow", None)
+        await query.answer()
+        await query.edit_message_text(
+            "Отправку сообщения отменили 💛",
+            reply_markup=ADMIN_MENU if can_admin(update) else RECIPIENT_MENU,
         )
         return
 
