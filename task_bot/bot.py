@@ -318,6 +318,23 @@ async def prompt_deadline_choice(query) -> None:
     )
 
 
+async def prompt_interval_choice(query) -> None:
+    await query.edit_message_text(
+        "Как часто напоминать, если задание ещё не выполнено?",
+        reply_markup=interval_keyboard(),
+    )
+
+
+def task_created_text(requester_id: int, draft: dict) -> str:
+    result = f"💌 Задание отправлено {person_dative(partner_id(requester_id))}."
+    if draft.get("start_at"):
+        result += f"\nНачать можно с {fmt_deadline(draft['start_at'])}."
+    if draft.get("deadline_at"):
+        result += f"\nДедлайн: {fmt_deadline(draft['deadline_at'])}."
+    result += f"\nНапоминания — каждые {fmt_interval(draft['interval'])} 💛"
+    return result
+
+
 async def create_task(
     context: ContextTypes.DEFAULT_TYPE,
     text: str,
@@ -689,10 +706,10 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             )
             return
         flow["text"] = value
-        flow["step"] = "interval"
+        flow["step"] = "start"
         await update.message.reply_text(
-            "Как часто напоминать, если задание ещё не выполнено?",
-            reply_markup=interval_keyboard(),
+            "Когда можно начать работу над заданием?",
+            reply_markup=start_choice_keyboard(),
         )
     elif flow.get("step") == "custom_interval":
         try:
@@ -703,10 +720,10 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 reply_markup=FLOW_CANCEL_KEYBOARD,
             )
             return
-        flow["step"] = "deadline"
+        await finish_draft(context, flow)
         await update.message.reply_text(
-            "Теперь выбери срок выполнения или оставь задание без срока.",
-            reply_markup=deadline_choice_keyboard(),
+            task_created_text(update.effective_user.id, flow),
+            reply_markup=menu_for(update.effective_user.id),
         )
 
 
@@ -723,10 +740,10 @@ async def handle_admin_photo(update: Update, context: ContextTypes.DEFAULT_TYPE)
         caption = update.message.caption
         if caption and flow.get("step") == "text" and not flow.get("text"):
             flow["text"] = caption.strip()
-            flow["step"] = "interval"
+            flow["step"] = "start"
             await update.message.reply_text(
-                "Фото и описание добавлены 💛 Как часто напоминать, если задание ещё не выполнено?",
-                reply_markup=interval_keyboard(),
+                "Фото и описание добавлены 💛 Когда можно начать работу над заданием?",
+                reply_markup=start_choice_keyboard(),
             )
         else:
             await update.message.reply_text(
@@ -896,11 +913,8 @@ async def handle_time_callback(query, context: ContextTypes.DEFAULT_TYPE, data: 
                 flow["step"] = "deadline"
                 await prompt_deadline_choice(query)
                 return
-            flow["step"] = "start"
-            await query.edit_message_text(
-                f"Дедлайн: {fmt_deadline(deadline_at)}.\n\nКогда можно начать работу над заданием?",
-                reply_markup=start_choice_keyboard(),
-            )
+            flow["step"] = "interval"
+            await prompt_interval_choice(query)
             return
         return
 
@@ -1091,9 +1105,12 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer("Начни создание просьбы заново 💛", show_alert=True)
             return
         flow["interval"] = int(data.split(":")[2])
-        flow["step"] = "deadline"
         await query.answer()
-        await prompt_deadline_choice(query)
+        await finish_draft(context, flow)
+        await query.edit_message_text(
+            task_created_text(update.effective_user.id, flow),
+            reply_markup=menu_for(update.effective_user.id),
+        )
     elif data == "flow:start:choose":
         flow = context.user_data.get("request_flow")
         if (not flow or flow.get("kind") != "create" or
@@ -1112,22 +1129,18 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer("Начни создание задания заново 💛", show_alert=True)
             return
         await query.answer()
-        await finish_draft(context, flow)
-        await query.edit_message_text(
-            f"💌 Задание отправлено {person_dative(partner_id(update.effective_user.id))}.\n"
-            f"Напоминания — каждые {fmt_interval(flow['interval'])} 💛",
-            reply_markup=menu_for(update.effective_user.id),
-        )
+        flow["step"] = "deadline"
+        await prompt_deadline_choice(query)
     elif data == "flow:deadline:none":
         flow = context.user_data.get("request_flow")
         if (not flow or flow.get("kind") != "create"
                 or flow.get("requester_id") != update.effective_user.id
-                or "text" not in flow or "interval" not in flow):
+                or "text" not in flow):
             await query.answer("Начни создание просьбы заново 💛", show_alert=True)
             return
         await query.answer()
-        flow["step"] = "start"
-        await query.edit_message_text("Когда можно начать работу над заданием?", reply_markup=start_choice_keyboard())
+        flow["step"] = "interval"
+        await prompt_interval_choice(query)
     elif data == "flow:deadline:choose":
         flow = context.user_data.get("request_flow")
         if (not flow or flow.get("kind") != "create"
