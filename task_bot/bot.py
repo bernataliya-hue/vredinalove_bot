@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import calendar
+import json
 import logging
 import os
 import sqlite3
@@ -80,7 +81,9 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 next_reminder_at TEXT NOT NULL,
                 completed_at TEXT,
-                deadline_at TEXT
+                deadline_at TEXT,
+                start_at TEXT,
+                photo_ids TEXT NOT NULL DEFAULT '[]'
             )"""
         )
         columns = {row["name"] for row in db.execute("PRAGMA table_info(tasks)")}
@@ -90,6 +93,10 @@ def init_db() -> None:
             db.execute("ALTER TABLE tasks ADD COLUMN requester_id INTEGER")
         if "assignee_id" not in columns:
             db.execute("ALTER TABLE tasks ADD COLUMN assignee_id INTEGER")
+        if "start_at" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN start_at TEXT")
+        if "photo_ids" not in columns:
+            db.execute("ALTER TABLE tasks ADD COLUMN photo_ids TEXT NOT NULL DEFAULT '[]'")
         db.execute(
             "UPDATE tasks SET requester_id = ?, assignee_id = ? "
             "WHERE requester_id IS NULL OR assignee_id IS NULL",
@@ -171,13 +178,23 @@ def task_message(task: sqlite3.Row, *, is_new: bool = False) -> tuple[str, Inlin
     )
     thanks = "Спасибо тебе заранее 🥰" if is_new else f"Буду очень {requester_thanks} 🥰"
     text = f"{intro}\n\n{task['text']}{deadline_line}\n\n{thanks}"
+    start_at = task["start_at"] if "start_at" in task.keys() else None
+    if start_at:
+        text = f"{text}\n\n▶️ Начать можно с {fmt_deadline(start_at)}."
+    quick_snoozes = [60, 180, 360, 720, 1440]
     return (
         text,
         InlineKeyboardMarkup(
             [[
                 InlineKeyboardButton("✅ Сделано", callback_data=f"done:{task['id']}"),
                 InlineKeyboardButton("⏰ Отложить", callback_data=f"snooze:{task['id']}"),
-            ]]
+            ]] + [[InlineKeyboardButton(
+                f"⏳ +{fmt_interval(minutes)}", callback_data=f"snoozequick:{task['id']}:{minutes}"
+            ) for minutes in quick_snoozes[:2]], [InlineKeyboardButton(
+                f"⏳ +{fmt_interval(minutes)}", callback_data=f"snoozequick:{task['id']}:{minutes}"
+            ) for minutes in quick_snoozes[2:4]], [InlineKeyboardButton(
+                "⏳ +1 дн.", callback_data=f"snoozequick:{task['id']}:1440"
+            )]]
         ),
     )
 
@@ -223,6 +240,14 @@ def deadline_choice_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton("❌ Отмена", callback_data="flow:cancel")],
         ]
     )
+
+
+def start_choice_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("▶️ Выбрать время начала", callback_data="flow:start:choose")],
+        [InlineKeyboardButton("Начать можно сразу", callback_data="flow:start:none")],
+        [InlineKeyboardButton("❌ Отмена", callback_data="flow:cancel")],
+    ])
 
 
 def calendar_keyboard(draft: dict) -> InlineKeyboardMarkup:
@@ -299,6 +324,8 @@ async def create_task(
     interval: int,
     deadline_at: str | None,
     requester_id: int = ADMIN_ID,
+    start_at: str | None = None,
+    photo_ids: list[str] | None = None,
 ) -> int:
     current = now()
     assignee_id = partner_id(requester_id)
@@ -306,16 +333,19 @@ async def create_task(
         cursor = db.execute(
             """INSERT INTO tasks
                 (text, interval_minutes, created_at, next_reminder_at, deadline_at,
-                 requester_id, assignee_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                 requester_id, assignee_id, start_at, photo_ids)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 text,
                 interval,
                 current.isoformat(),
-                (current + timedelta(minutes=interval)).isoformat(),
+                max(current + timedelta(minutes=interval),
+                    datetime.fromisoformat(start_at).astimezone(timezone.utc) if start_at else current).isoformat(),
                 deadline_at,
                 requester_id,
                 assignee_id,
+                start_at,
+                json.dumps(photo_ids or []),
             ),
         )
         task_id = cursor.lastrowid
@@ -328,6 +358,8 @@ async def create_task(
             text=message,
             reply_markup=markup,
         )
+        for photo_id in photo_ids or []:
+            await context.bot.send_photo(chat_id=assignee_id, photo=photo_id)
     except Exception:
         log.exception("Could not deliver request; it remains saved")
     return task_id
@@ -347,7 +379,8 @@ async def send_creation_text_prompt(
     # the previous message, which is confusing for this menu action.
     await context.bot.send_message(
         chat_id,
-        f"Напиши, пожалуйста, о чём попросить {person_accusative(partner_id(chat_id))}.\n"
+        f"Напиши, пожалуйста, о чём попросить {person_accusative(partner_id(chat_id))}. "
+        "К заданию можно добавить до 10 фотографий.\n"
         "Если передумал(а), нажми кнопку отмены в следующем сообщении.",
     )
     await context.bot.send_message(
@@ -433,7 +466,7 @@ async def send_active_requests(
 ) -> None:
     with connect() as db:
         tasks = db.execute(
-            """SELECT id, text, interval_minutes, deadline_at, requester_id, assignee_id FROM tasks
+            """SELECT id, text, interval_minutes, deadline_at, start_at, requester_id, assignee_id FROM tasks
                WHERE completed_at IS NULL AND (requester_id = ? OR assignee_id = ?)
                ORDER BY id""",
             (viewer_id, viewer_id),
@@ -462,11 +495,19 @@ async def send_active_requests(
         if section not in seen_sections:
             lines.append(section)
             seen_sections.add(section)
-        lines.append(f"• Кто сделает: {assignee_name}\n  {task['text']}\n  🗓 Дедлайн: {deadline}")
+        start_at = fmt_deadline(task["start_at"]) if task["start_at"] else "можно начинать сразу"
+        lines.append(f"• Кто сделает: {assignee_name}\n  {task['text']}\n  ▶️ Начало: {start_at}\n  🗓 Дедлайн: {deadline}")
         if task["assignee_id"] == viewer_id:
             buttons.append([
                 InlineKeyboardButton(f"✅ Сделано: {short_text}", callback_data=f"done:{task['id']}"),
                 InlineKeyboardButton(f"⏰ Отложить: {short_text}", callback_data=f"snooze:{task['id']}"),
+            ])
+            buttons.append([
+                InlineKeyboardButton("+1 ч", callback_data=f"snoozequick:{task['id']}:60"),
+                InlineKeyboardButton("+3 ч", callback_data=f"snoozequick:{task['id']}:180"),
+                InlineKeyboardButton("+6 ч", callback_data=f"snoozequick:{task['id']}:360"),
+                InlineKeyboardButton("+12 ч", callback_data=f"snoozequick:{task['id']}:720"),
+                InlineKeyboardButton("+1 д", callback_data=f"snoozequick:{task['id']}:1440"),
             ])
         elif task["requester_id"] == viewer_id:
             buttons.append([InlineKeyboardButton(f"🗑 Снять: {short_text}", callback_data=f"cancel:{task['id']}")])
@@ -672,6 +713,27 @@ async def handle_admin_text(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 async def handle_admin_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.message.photo or not is_member(update):
         return
+    flow = context.user_data.get("request_flow")
+    if flow and flow.get("kind") == "create" and flow.get("requester_id") == update.effective_user.id:
+        photo_ids = flow.setdefault("photo_ids", [])
+        if len(photo_ids) >= 10:
+            await update.message.reply_text("Можно добавить не больше 10 фотографий к заданию 💛")
+            return
+        photo_ids.append(update.message.photo[-1].file_id)
+        caption = update.message.caption
+        if caption and flow.get("step") == "text" and not flow.get("text"):
+            flow["text"] = caption.strip()
+            flow["step"] = "interval"
+            await update.message.reply_text(
+                "Фото и описание добавлены 💛 Как часто напоминать, если задание ещё не выполнено?",
+                reply_markup=interval_keyboard(),
+            )
+        else:
+            await update.message.reply_text(
+                f"Фото добавлено ({len(photo_ids)}/10). Можешь прислать ещё или написать текст задания 💛",
+                reply_markup=FLOW_CANCEL_KEYBOARD,
+            )
+        return
     if not context.user_data.get("message_flow"):
         return
 
@@ -722,7 +784,8 @@ def move_calendar_month(current: date, delta: int) -> date:
 
 def render_time_picker(draft: dict) -> str:
     selected = date.fromisoformat(draft["deadline_date"])
-    label = "Новый срок" if draft.get("kind") == "snooze" else "Дедлайн"
+    label = ("Новый срок" if draft.get("kind") == "snooze" else
+             "Время начала" if draft.get("calendar_field") == "start_at" else "Дедлайн")
     return (
         f"📅 {label}: {selected.strftime('%d.%m.%Y')}\n\n"
         f"Прокручивай часы и минуты стрелками:\n"
@@ -737,6 +800,8 @@ async def finish_draft(context: ContextTypes.DEFAULT_TYPE, draft: dict) -> int:
         draft["interval"],
         draft.get("deadline_at"),
         draft.get("requester_id", ADMIN_ID),
+        draft.get("start_at"),
+        draft.get("photo_ids", []),
     )
     context.user_data.pop("request_flow", None)
     return task_id
@@ -787,6 +852,7 @@ async def handle_time_callback(query, context: ContextTypes.DEFAULT_TYPE, data: 
         await query.answer()
         await query.edit_message_text(
             "Выбери дату нового срока:" if flow.get("kind") == "snooze"
+            else "Выбери дату начала работы:" if flow.get("calendar_field") == "start_at"
             else "Выбери дату дедлайна:",
             reply_markup=calendar_keyboard(flow),
         )
@@ -802,8 +868,8 @@ async def handle_time_callback(query, context: ContextTypes.DEFAULT_TYPE, data: 
             )
             return
         deadline_at = deadline_local.astimezone(timezone.utc).isoformat()
-        await query.answer()
         if flow.get("kind") == "snooze":
+            await query.answer()
             request = await snooze_request(context, flow["request_id"], deadline_at)
             context.user_data.pop("request_flow", None)
             if not request:
@@ -818,14 +884,24 @@ async def handle_time_callback(query, context: ContextTypes.DEFAULT_TYPE, data: 
                 reply_markup=menu_for(viewer_id),
             )
         else:
-            flow["deadline_at"] = deadline_at
-            await finish_draft(context, flow)
+            target_field = flow.get("calendar_field", "deadline_at")
+            if (target_field == "start_at" and flow.get("deadline_at")
+                    and datetime.fromisoformat(flow["deadline_at"]) <= datetime.fromisoformat(deadline_at)):
+                await query.answer("Начало работы должно быть раньше дедлайна.", show_alert=True)
+                return
+            await query.answer()
+            flow[target_field] = deadline_at
+            if flow.get("calendar_field") == "start_at":
+                flow["calendar_field"] = None
+                flow["step"] = "deadline"
+                await prompt_deadline_choice(query)
+                return
+            flow["step"] = "start"
             await query.edit_message_text(
-                f"💌 Задание отправлено {person_dative(partner_id(viewer_id))}.\n"
-                f"Срок: {fmt_deadline(deadline_at)}.\n"
-                f"Напоминания — каждые {fmt_interval(flow['interval'])} 💛",
-                reply_markup=menu_for(viewer_id),
+                f"Дедлайн: {fmt_deadline(deadline_at)}.\n\nКогда можно начать работу над заданием?",
+                reply_markup=start_choice_keyboard(),
             )
+            return
         return
 
     parts = data.split(":")
@@ -882,6 +958,34 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     if data.startswith("snooze:"):
         await begin_snooze(update, context)
+        return
+    if data.startswith("snoozequick:"):
+        parts = data.split(":")
+        try:
+            task_id, minutes = int(parts[1]), int(parts[2])
+        except (ValueError, IndexError):
+            await query.answer("Не получилось отложить задание.", show_alert=True)
+            return
+        if minutes not in {60, 180, 360, 720, 1440}:
+            await query.answer("Такой интервал недоступен.", show_alert=True)
+            return
+        with connect() as db:
+            task = db.execute("SELECT * FROM tasks WHERE id = ? AND completed_at IS NULL", (task_id,)).fetchone()
+            if not task or not update.effective_user or task["assignee_id"] != update.effective_user.id:
+                await query.answer("Отложить задание может только исполнитель.", show_alert=True)
+                return
+            next_time = now() + timedelta(minutes=minutes)
+            db.execute("UPDATE tasks SET next_reminder_at = ? WHERE id = ?", (next_time.isoformat(), task_id))
+        await query.answer(f"Напомню через {fmt_interval(minutes)} 💛")
+        try:
+            await context.bot.send_message(
+                task["requester_id"],
+                f"💌 {person_name(task['assignee_id'])} отложил(а) задание:\n\n{task['text']}\n\n"
+                f"Следующее напоминание — {fmt_deadline(next_time.isoformat())} 💛",
+            )
+        except Exception:
+            log.exception("Could not notify requester about a postponed reminder")
+        await query.edit_message_reply_markup(reply_markup=None)
         return
     if data.startswith("cancel:"):
         request_id = int(data.split(":", 1)[1])
@@ -990,12 +1094,22 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         flow["step"] = "deadline"
         await query.answer()
         await prompt_deadline_choice(query)
-    elif data == "flow:deadline:none":
+    elif data == "flow:start:choose":
         flow = context.user_data.get("request_flow")
-        if (not flow or flow.get("kind") != "create"
-                or flow.get("requester_id") != update.effective_user.id
-                or "text" not in flow or "interval" not in flow):
-            await query.answer("Начни создание просьбы заново 💛", show_alert=True)
+        if (not flow or flow.get("kind") != "create" or
+                flow.get("requester_id") != update.effective_user.id):
+            await query.answer("Начни создание задания заново 💛", show_alert=True)
+            return
+        flow["calendar_field"] = "start_at"
+        flow["calendar_month"] = datetime.now(TIMEZONE).date().replace(day=1)
+        flow["step"] = "calendar"
+        await query.answer()
+        await query.edit_message_text("Когда можно начать работу над заданием?", reply_markup=calendar_keyboard(flow))
+    elif data == "flow:start:none":
+        flow = context.user_data.get("request_flow")
+        if (not flow or flow.get("kind") != "create" or
+                flow.get("requester_id") != update.effective_user.id):
+            await query.answer("Начни создание задания заново 💛", show_alert=True)
             return
         await query.answer()
         await finish_draft(context, flow)
@@ -1004,6 +1118,16 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             f"Напоминания — каждые {fmt_interval(flow['interval'])} 💛",
             reply_markup=menu_for(update.effective_user.id),
         )
+    elif data == "flow:deadline:none":
+        flow = context.user_data.get("request_flow")
+        if (not flow or flow.get("kind") != "create"
+                or flow.get("requester_id") != update.effective_user.id
+                or "text" not in flow or "interval" not in flow):
+            await query.answer("Начни создание просьбы заново 💛", show_alert=True)
+            return
+        await query.answer()
+        flow["step"] = "start"
+        await query.edit_message_text("Когда можно начать работу над заданием?", reply_markup=start_choice_keyboard())
     elif data == "flow:deadline:choose":
         flow = context.user_data.get("request_flow")
         if (not flow or flow.get("kind") != "create"
@@ -1011,6 +1135,7 @@ async def callback_router(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             await query.answer("Начни создание просьбы заново 💛", show_alert=True)
             return
         flow["calendar_month"] = datetime.now(TIMEZONE).date().replace(day=1)
+        flow["calendar_field"] = "deadline_at"
         flow["step"] = "calendar"
         await query.answer()
         await query.edit_message_text(
